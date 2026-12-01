@@ -3,7 +3,7 @@ import sys
 import uuid
 from datetime import date, timedelta
 
-from flask import Flask, request, jsonify, render_template, session, redirect
+from flask import Flask, request, jsonify, render_template, session, redirect, send_file
 from models import (
     db, MutualFund, Stock, BankAccount, Loan, ChitFund, FixedDeposit,
     CreditGiven, Income, Expense, Transfer,
@@ -422,6 +422,60 @@ def mutual_funds_page():
 @app.route('/stocks')
 def stocks_page():
     return render_template('stocks.html')
+
+@app.route('/admin')
+def admin_page():
+    return render_template('admin.html')
+
+
+@app.route('/admin/db/download')
+def admin_db_download():
+    """Download a WAL-consistent copy of the live database (backup / migration)."""
+    import sqlite3 as _sq, tempfile as _tf
+    if not os.path.exists(db_path):
+        return jsonify({'error': 'no database yet'}), 404
+    fd, tmp = _tf.mkstemp(suffix='.db', dir=os.path.dirname(db_path) or None)
+    os.close(fd)
+    src = _sq.connect(db_path); dst = _sq.connect(tmp)
+    with dst:
+        src.backup(dst)
+    src.close(); dst.close()
+    fname = 'finance-' + date.today().isoformat() + '.db'
+    return send_file(tmp, as_attachment=True, download_name=fname,
+                     mimetype='application/x-sqlite3')
+
+
+@app.route('/admin/db/upload', methods=['POST'])
+def admin_db_upload():
+    """Replace the live database with an uploaded SQLite file, then restart so the
+    new file is reopened. Validates it's SQLite with a `stocks` table first."""
+    import sqlite3 as _sq
+    f = request.files.get('dbfile')
+    if not f or not f.filename:
+        return jsonify({'error': 'no file uploaded'}), 400
+    incoming = db_path + '.incoming'
+    f.save(incoming)
+    try:
+        con = _sq.connect(incoming)
+        tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        con.close()
+        if 'stocks' not in tables:
+            os.remove(incoming)
+            return jsonify({'error': 'not a FinTracker database (no stocks table)'}), 400
+    except Exception:
+        try: os.remove(incoming)
+        except OSError: pass
+        return jsonify({'error': 'file is not a valid SQLite database'}), 400
+    # Drop any stale WAL/SHM sidecars, swap the file in atomically, then exit so
+    # the server restarts and reopens the new database (Render relaunches it).
+    for sfx in ('-wal', '-shm'):
+        try: os.remove(db_path + sfx)
+        except OSError: pass
+    os.replace(incoming, db_path)
+    import threading
+    threading.Timer(0.5, lambda: os._exit(0)).start()
+    return jsonify({'ok': True, 'message': 'Database replaced. Restarting…'})
 
 @app.route('/bank-accounts')
 @app.route('/accounts')
@@ -1761,4 +1815,8 @@ if __name__ == '__main__':
         threading.Timer(1.5, lambda: webbrowser.open('http://localhost:5000')).start()
         app.run(host='127.0.0.1', port=5000, debug=False)
     else:
-        app.run(debug=True, port=5000)
+        # Bind 0.0.0.0 and honour $PORT so cloud hosts (Render, etc.) can route to
+        # the app. Debug off when a PORT is provided (production). gunicorn is the
+        # real production entrypoint; this just removes the localhost footgun.
+        port = int(os.environ.get('PORT', 5000))
+        app.run(host='0.0.0.0', port=port, debug='PORT' not in os.environ)

@@ -34,9 +34,11 @@ if FROZEN:
 elif os.environ.get('DATABASE_URL'):
     # Hosted Postgres (e.g. Neon on Render's free tier). Durable, no local file.
     app = Flask(__name__)
-    _url = os.environ['DATABASE_URL']
-    if _url.startswith('postgres://'):              # SQLAlchemy 2.x wants postgresql://
-        _url = _url.replace('postgres://', 'postgresql://', 1)
+    import re as _re
+    # Force the psycopg2 driver explicitly. A bare postgresql:// lets SQLAlchemy
+    # pick a default DBAPI that may be psycopg v3 (not installed) -> ImportError.
+    _url = _re.sub(r'^postgres(ql)?(\+[a-z0-9]+)?://',
+                   'postgresql+psycopg2://', os.environ['DATABASE_URL'], count=1)
     app.config['SQLALCHEMY_DATABASE_URI'] = _url
     db_path = None
     IS_SQLITE = False

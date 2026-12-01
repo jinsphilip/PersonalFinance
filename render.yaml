@@ -1,25 +1,20 @@
 # Render Blueprint for FinTracker — https://render.com/docs/blueprint-spec
-# Keeps SQLite on a persistent disk so data survives deploys/restarts.
+# Free web service + external free Postgres (Neon). No persistent disk needed:
+# data lives in Postgres, so it survives deploys/restarts/sleep.
 # New -> Blueprint in the Render dashboard reads this file.
 services:
   - type: web
     name: fintracker
     runtime: python
-    plan: starter            # paid: a persistent disk requires a paid instance
+    plan: free               # free tier (sleeps when idle; cold start ~1 min)
     buildCommand: pip install -r requirements.txt
-    # One worker — multiple processes writing one SQLite file contend on locks.
-    # WAL + busy_timeout + a few threads is the safe concurrency shape here.
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
-    disk:
-      name: fintracker-data
-      mountPath: /var/data
-      sizeGB: 1
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120
     envVars:
-      - key: FINTRACKER_DB          # SQLite lives on the persistent disk
-        value: /var/data/finance.db
-      - key: FINTRACKER_SECRET      # stable session secret -> logins survive restarts
+      - key: DATABASE_URL        # Neon Postgres connection string (paste in dashboard)
+        sync: false
+      - key: FINTRACKER_SECRET   # stable session secret -> logins survive restarts
         generateValue: true
-      - key: FINTRACKER_PASSWORD    # REQUIRED: set in the dashboard (remote login gate)
+      - key: FINTRACKER_PASSWORD # REQUIRED: set in the dashboard (remote login gate)
         sync: false
       - key: PYTHON_VERSION
         value: 3.11.9

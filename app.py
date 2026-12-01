@@ -30,8 +30,19 @@ if FROZEN:
     )
     db_path = os.path.join(APP_DIR, 'finance.db')
     app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + db_path
+    IS_SQLITE = True
+elif os.environ.get('DATABASE_URL'):
+    # Hosted Postgres (e.g. Neon on Render's free tier). Durable, no local file.
+    app = Flask(__name__)
+    _url = os.environ['DATABASE_URL']
+    if _url.startswith('postgres://'):              # SQLAlchemy 2.x wants postgresql://
+        _url = _url.replace('postgres://', 'postgresql://', 1)
+    app.config['SQLALCHEMY_DATABASE_URI'] = _url
+    db_path = None
+    IS_SQLITE = False
 else:
     app = Flask(__name__)
+    IS_SQLITE = True
     # Pin to ONE explicit absolute file so the DB can never silently move between
     # the project root and instance/ across Flask-SQLAlchemy versions (which is
     # what caused a fresh/empty DB to be read while real data sat in the other
@@ -53,8 +64,12 @@ else:
     app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + db_path
 
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-# Wait up to 30s for a busy lock instead of failing immediately (sqlite default 5s).
-app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'connect_args': {'timeout': 30}}
+if IS_SQLITE:
+    # Wait up to 30s for a busy lock instead of failing immediately (sqlite default 5s).
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'connect_args': {'timeout': 30}}
+else:
+    # Neon/managed Postgres drops idle connections; pre-ping avoids stale-conn errors.
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True}
 db.init_app(app)
 
 
@@ -402,9 +417,11 @@ if not APP_PASSWORD:
           'localhost only. Set it to enable login + remote access.')
 
 with app.app_context():
-    _backup_db()              # snapshot current data before doing anything
+    if IS_SQLITE:
+        _backup_db()              # snapshot current data before doing anything
     db.create_all()
-    ensure_legacy_columns()   # patch new columns onto pre-existing tables first
+    if IS_SQLITE:
+        ensure_legacy_columns()   # patch new columns onto pre-existing SQLite tables
     services.seed_masters()
     migrate_legacy_if_needed()
 
@@ -425,12 +442,16 @@ def stocks_page():
 
 @app.route('/admin')
 def admin_page():
-    return render_template('admin.html')
+    return render_template('admin.html', is_sqlite=IS_SQLITE)
 
 
 @app.route('/admin/db/download')
 def admin_db_download():
-    """Download a WAL-consistent copy of the live database (backup / migration)."""
+    """Download a WAL-consistent copy of the live SQLite database (backup).
+    Not applicable on Postgres — use your Postgres provider's backups there."""
+    if not IS_SQLITE:
+        return jsonify({'error': 'Download is for SQLite only. On Postgres use '
+                                 'your provider (e.g. Neon) backups/branching.'}), 400
     import sqlite3 as _sq, tempfile as _tf
     if not os.path.exists(db_path):
         return jsonify({'error': 'no database yet'}), 404
@@ -445,15 +466,58 @@ def admin_db_download():
                      mimetype='application/x-sqlite3')
 
 
+def _import_sqlite_into_active_db(src_path):
+    """Copy every row from a FinTracker SQLite file into the CURRENTLY active
+    database (SQLite or Postgres). Clears existing rows first, inserts parents
+    before children (FK-safe), keeps only columns the current schema has, and
+    resets Postgres id sequences afterwards. Returns a per-table count dict."""
+    from sqlalchemy import create_engine, MetaData
+    src = create_engine('sqlite:///' + src_path)
+    src_md = MetaData(); src_md.reflect(bind=src)
+    tables = list(db.metadata.sorted_tables)        # parents first
+    counts = {}
+    tgt = db.engine
+    try:
+        with tgt.begin() as t, src.connect() as s:
+            for tbl in reversed(tables):            # children first
+                t.execute(tbl.delete())
+            for tbl in tables:                      # parents first
+                if tbl.name not in src_md.tables:
+                    continue
+                cols = {c.name for c in tbl.columns}
+                rows = [{k: v for k, v in r._mapping.items() if k in cols}
+                        for r in s.execute(src_md.tables[tbl.name].select())]
+                if rows:
+                    t.execute(tbl.insert(), rows)
+                    counts[tbl.name] = len(rows)
+        if tgt.dialect.name == 'postgresql':        # bump SERIAL sequences past copied ids
+            from sqlalchemy import text as _text
+            with tgt.begin() as t:
+                for tbl in tables:
+                    pk = list(tbl.primary_key.columns)
+                    if len(pk) == 1 and str(pk[0].type).upper().startswith(('INT', 'BIG')):
+                        col = pk[0].name
+                        try:
+                            t.execute(_text(
+                                f"SELECT setval(pg_get_serial_sequence('{tbl.name}', '{col}'), "
+                                f"COALESCE((SELECT MAX({col}) FROM {tbl.name}), 1))"))
+                        except Exception:
+                            pass
+    finally:
+        src.dispose()
+    return counts
+
+
 @app.route('/admin/db/upload', methods=['POST'])
 def admin_db_upload():
-    """Replace the live database with an uploaded SQLite file, then restart so the
-    new file is reopened. Validates it's SQLite with a `stocks` table first."""
-    import sqlite3 as _sq
+    """Import a FinTracker SQLite file into the live database (SQLite or Postgres),
+    replacing all current data. Used to move your PC's finance.db to a hosted DB."""
+    import sqlite3 as _sq, tempfile as _tf
     f = request.files.get('dbfile')
     if not f or not f.filename:
         return jsonify({'error': 'no file uploaded'}), 400
-    incoming = db_path + '.incoming'
+    fd, incoming = _tf.mkstemp(suffix='.db')
+    os.close(fd)
     f.save(incoming)
     try:
         con = _sq.connect(incoming)
@@ -461,21 +525,17 @@ def admin_db_upload():
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         con.close()
         if 'stocks' not in tables:
-            os.remove(incoming)
             return jsonify({'error': 'not a FinTracker database (no stocks table)'}), 400
-    except Exception:
+        counts = _import_sqlite_into_active_db(incoming)
+        total = sum(counts.values())
+        return jsonify({'ok': True, 'message': f'Imported {total} rows across '
+                        f'{len(counts)} tables.', 'counts': counts})
+    except Exception as e:
+        return jsonify({'error': 'Import failed: ' + str(e)[:200]}), 400
+    finally:
         try: os.remove(incoming)
         except OSError: pass
-        return jsonify({'error': 'file is not a valid SQLite database'}), 400
-    # Drop any stale WAL/SHM sidecars, swap the file in atomically, then exit so
-    # the server restarts and reopens the new database (Render relaunches it).
-    for sfx in ('-wal', '-shm'):
-        try: os.remove(db_path + sfx)
-        except OSError: pass
-    os.replace(incoming, db_path)
-    import threading
-    threading.Timer(0.5, lambda: os._exit(0)).start()
-    return jsonify({'ok': True, 'message': 'Database replaced. Restarting…'})
+
 
 @app.route('/bank-accounts')
 @app.route('/accounts')

@@ -473,24 +473,36 @@ def _import_sqlite_into_active_db(src_path):
     database (SQLite or Postgres). Clears existing rows first, inserts parents
     before children (FK-safe), keeps only columns the current schema has, and
     resets Postgres id sequences afterwards. Returns a per-table count dict."""
-    from sqlalchemy import create_engine, MetaData
+    from sqlalchemy import create_engine, inspect as _inspect, select as _select, Table, MetaData
+    # The *_master tables are reference data the app seeds itself on startup — never
+    # import them (a legacy/odd file can carry bad rows). User data references their
+    # codes, which already exist from seed_masters().
+    MASTERS = {'account_types_master', 'transaction_categories_master'}
     src = create_engine('sqlite:///' + src_path)
-    src_md = MetaData(); src_md.reflect(bind=src)
-    tables = list(db.metadata.sorted_tables)        # parents first
+    src_insp = _inspect(src)
+    src_tables = set(src_insp.get_table_names())
+    tables = [t for t in db.metadata.sorted_tables if t.name not in MASTERS]  # parents first
     counts = {}
     tgt = db.engine
     try:
         with tgt.begin() as t, src.connect() as s:
-            for tbl in reversed(tables):            # children first
+            for tbl in reversed(tables):            # clear children first
                 t.execute(tbl.delete())
-            for tbl in tables:                      # parents first
-                if tbl.name not in src_md.tables:
+            for tbl in tables:                      # insert parents first
+                if tbl.name not in src_tables:
                     continue
-                cols = {c.name for c in tbl.columns}
-                rows = [{k: v for k, v in r._mapping.items() if k in cols}
-                        for r in s.execute(src_md.tables[tbl.name].select())]
+                src_cols = {c['name'] for c in src_insp.get_columns(tbl.name)}
+                shared = [c.name for c in tbl.columns if c.name in src_cols]  # match by name
+                if not shared:
+                    continue
+                src_tbl = Table(tbl.name, MetaData(), autoload_with=src)
+                sel = _select(*[src_tbl.c[name] for name in shared])
+                rows = [dict(zip(shared, r)) for r in s.execute(sel).all()]
                 if rows:
-                    t.execute(tbl.insert(), rows)
+                    try:
+                        t.execute(tbl.insert(), rows)
+                    except Exception as e:
+                        raise RuntimeError(f"table '{tbl.name}': {e}") from e
                     counts[tbl.name] = len(rows)
         if tgt.dialect.name == 'postgresql':        # bump SERIAL sequences past copied ids
             from sqlalchemy import text as _text

@@ -3,7 +3,7 @@ import sys
 import uuid
 from datetime import date, timedelta
 
-from flask import Flask, request, jsonify, render_template, session, redirect
+from flask import Flask, request, jsonify, render_template, session, redirect, send_file
 from models import (
     db, MutualFund, Stock, BankAccount, Loan, ChitFund, FixedDeposit,
     CreditGiven, Income, Expense, Transfer,
@@ -30,8 +30,19 @@ if FROZEN:
     )
     db_path = os.path.join(APP_DIR, 'finance.db')
     app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + db_path
+    IS_SQLITE = True
+elif os.environ.get('DATABASE_URL'):
+    # Hosted Postgres (e.g. Neon on Render's free tier). Durable, no local file.
+    app = Flask(__name__)
+    _url = os.environ['DATABASE_URL']
+    if _url.startswith('postgres://'):              # SQLAlchemy 2.x wants postgresql://
+        _url = _url.replace('postgres://', 'postgresql://', 1)
+    app.config['SQLALCHEMY_DATABASE_URI'] = _url
+    db_path = None
+    IS_SQLITE = False
 else:
     app = Flask(__name__)
+    IS_SQLITE = True
     # Pin to ONE explicit absolute file so the DB can never silently move between
     # the project root and instance/ across Flask-SQLAlchemy versions (which is
     # what caused a fresh/empty DB to be read while real data sat in the other
@@ -53,8 +64,12 @@ else:
     app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + db_path
 
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-# Wait up to 30s for a busy lock instead of failing immediately (sqlite default 5s).
-app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'connect_args': {'timeout': 30}}
+if IS_SQLITE:
+    # Wait up to 30s for a busy lock instead of failing immediately (sqlite default 5s).
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'connect_args': {'timeout': 30}}
+else:
+    # Neon/managed Postgres drops idle connections; pre-ping avoids stale-conn errors.
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True}
 db.init_app(app)
 
 
@@ -125,7 +140,8 @@ def _password_from_bat():
 def _resolve_password():
     """Login password from (in order): env var, password.txt, set_api_key.bat.
     Works regardless of how the app is launched."""
-    return (os.environ.get('FINTRACKER_PASSWORD') or _password_from_txt()
+    return (os.environ.get('FINTRACKER_PASSWORD'
+    '') or _password_from_txt()
             or _password_from_bat())
 
 
@@ -265,7 +281,8 @@ def ensure_legacy_columns():
         'credits': [('account_id', 'INTEGER')],
         'chit_funds': [('account_id', 'INTEGER')],
         'stocks': [('currency', "VARCHAR(8) DEFAULT 'INR'"), ('fx_rate', 'FLOAT DEFAULT 1.0'),
-                   ('purchase_date', 'VARCHAR(20)'), ('prev_close', 'FLOAT')],
+                   ('purchase_date', 'VARCHAR(20)'), ('prev_close', 'FLOAT'), ('tags', 'VARCHAR(255)'),
+                   ('week52_high', 'FLOAT'), ('week52_low', 'FLOAT')],
         'mutual_funds': [
             ('is_sip', 'BOOLEAN DEFAULT 0'), ('sip_amount', 'FLOAT DEFAULT 0'),
             ('sip_day', 'INTEGER'), ('sip_frequency', "VARCHAR(15) DEFAULT 'monthly'"),
@@ -400,9 +417,11 @@ if not APP_PASSWORD:
           'localhost only. Set it to enable login + remote access.')
 
 with app.app_context():
-    _backup_db()              # snapshot current data before doing anything
+    if IS_SQLITE:
+        _backup_db()              # snapshot current data before doing anything
     db.create_all()
-    ensure_legacy_columns()   # patch new columns onto pre-existing tables first
+    if IS_SQLITE:
+        ensure_legacy_columns()   # patch new columns onto pre-existing SQLite tables
     services.seed_masters()
     migrate_legacy_if_needed()
 
@@ -420,6 +439,103 @@ def mutual_funds_page():
 @app.route('/stocks')
 def stocks_page():
     return render_template('stocks.html')
+
+@app.route('/admin')
+def admin_page():
+    return render_template('admin.html', is_sqlite=IS_SQLITE)
+
+
+@app.route('/admin/db/download')
+def admin_db_download():
+    """Download a WAL-consistent copy of the live SQLite database (backup).
+    Not applicable on Postgres — use your Postgres provider's backups there."""
+    if not IS_SQLITE:
+        return jsonify({'error': 'Download is for SQLite only. On Postgres use '
+                                 'your provider (e.g. Neon) backups/branching.'}), 400
+    import sqlite3 as _sq, tempfile as _tf
+    if not os.path.exists(db_path):
+        return jsonify({'error': 'no database yet'}), 404
+    fd, tmp = _tf.mkstemp(suffix='.db', dir=os.path.dirname(db_path) or None)
+    os.close(fd)
+    src = _sq.connect(db_path); dst = _sq.connect(tmp)
+    with dst:
+        src.backup(dst)
+    src.close(); dst.close()
+    fname = 'finance-' + date.today().isoformat() + '.db'
+    return send_file(tmp, as_attachment=True, download_name=fname,
+                     mimetype='application/x-sqlite3')
+
+
+def _import_sqlite_into_active_db(src_path):
+    """Copy every row from a FinTracker SQLite file into the CURRENTLY active
+    database (SQLite or Postgres). Clears existing rows first, inserts parents
+    before children (FK-safe), keeps only columns the current schema has, and
+    resets Postgres id sequences afterwards. Returns a per-table count dict."""
+    from sqlalchemy import create_engine, MetaData
+    src = create_engine('sqlite:///' + src_path)
+    src_md = MetaData(); src_md.reflect(bind=src)
+    tables = list(db.metadata.sorted_tables)        # parents first
+    counts = {}
+    tgt = db.engine
+    try:
+        with tgt.begin() as t, src.connect() as s:
+            for tbl in reversed(tables):            # children first
+                t.execute(tbl.delete())
+            for tbl in tables:                      # parents first
+                if tbl.name not in src_md.tables:
+                    continue
+                cols = {c.name for c in tbl.columns}
+                rows = [{k: v for k, v in r._mapping.items() if k in cols}
+                        for r in s.execute(src_md.tables[tbl.name].select())]
+                if rows:
+                    t.execute(tbl.insert(), rows)
+                    counts[tbl.name] = len(rows)
+        if tgt.dialect.name == 'postgresql':        # bump SERIAL sequences past copied ids
+            from sqlalchemy import text as _text
+            with tgt.begin() as t:
+                for tbl in tables:
+                    pk = list(tbl.primary_key.columns)
+                    if len(pk) == 1 and str(pk[0].type).upper().startswith(('INT', 'BIG')):
+                        col = pk[0].name
+                        try:
+                            t.execute(_text(
+                                f"SELECT setval(pg_get_serial_sequence('{tbl.name}', '{col}'), "
+                                f"COALESCE((SELECT MAX({col}) FROM {tbl.name}), 1))"))
+                        except Exception:
+                            pass
+    finally:
+        src.dispose()
+    return counts
+
+
+@app.route('/admin/db/upload', methods=['POST'])
+def admin_db_upload():
+    """Import a FinTracker SQLite file into the live database (SQLite or Postgres),
+    replacing all current data. Used to move your PC's finance.db to a hosted DB."""
+    import sqlite3 as _sq, tempfile as _tf
+    f = request.files.get('dbfile')
+    if not f or not f.filename:
+        return jsonify({'error': 'no file uploaded'}), 400
+    fd, incoming = _tf.mkstemp(suffix='.db')
+    os.close(fd)
+    f.save(incoming)
+    try:
+        con = _sq.connect(incoming)
+        tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        con.close()
+        if 'stocks' not in tables:
+            return jsonify({'error': 'not a FinTracker database (no stocks table)'}), 400
+        counts = _import_sqlite_into_active_db(incoming)
+        total = sum(counts.values())
+        return jsonify({'ok': True, 'message': f'Imported {total} rows across '
+                        f'{len(counts)} tables.', 'counts': counts})
+    except Exception as e:
+        return jsonify({'error': 'Import failed: ' + str(e)[:200]}), 400
+    finally:
+        try: os.remove(incoming)
+        except OSError: pass
+
 
 @app.route('/bank-accounts')
 @app.route('/accounts')
@@ -919,12 +1035,61 @@ def api_ai_backtest():
 
 # ─── Stocks ────────────────────────────────────────────────────────────────────
 
+def _norm_tags(raw):
+    """Normalise a tags input (list or comma string) to a clean comma string."""
+    if isinstance(raw, list):
+        parts = raw
+    else:
+        parts = (raw or '').split(',')
+    seen, out = set(), []
+    for p in parts:
+        t = str(p).strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return ', '.join(out)
+
+
+@app.route('/api/stocks/search')
+def api_stocks_search():
+    """Ticker autocomplete: ?q=... -> matching equities (symbol/name/exchange)."""
+    return jsonify(prices.search_symbols(request.args.get('q', '')))
+
+
 @app.route('/api/stocks', methods=['GET', 'POST'])
 def api_stocks():
     if request.method == 'GET':
         return jsonify([s.to_dict() for s in Stock.query.all()])
     data = request.json
     currency = (data.get('currency') or 'INR').upper()
+    demat = (data['demat_account'] or '').strip()
+    ticker = (data['ticker'] or '').strip().upper()
+    add_qty = int(data['quantity'])
+    add_price = float(data['avg_price'])
+
+    # If this (demat, ticker) already exists, average the buy price and add the
+    # quantity into that holding instead of creating a duplicate row.
+    existing = Stock.query.filter(
+        Stock.demat_account == demat,
+        db.func.upper(Stock.ticker) == ticker,
+    ).first()
+    if existing:
+        total = existing.quantity + add_qty
+        if total > 0:
+            existing.avg_price = (existing.quantity * existing.avg_price + add_qty * add_price) / total
+        existing.quantity = total
+        # Refresh current price / metadata from the new entry where provided.
+        if data.get('current_price'):
+            existing.current_price = float(data['current_price'])
+        if data.get('sector'):
+            existing.sector = data['sector']
+        if data.get('purchase_date'):
+            existing.purchase_date = data['purchase_date']
+        if 'tags' in data:
+            existing.tags = _norm_tags(data.get('tags'))
+        db.session.commit()
+        return jsonify({**existing.to_dict(), 'merged': True}), 200
+
     # Resolve fx: explicit value > live lookup for non-INR > 1.0 fallback.
     if data.get('fx_rate'):
         fx_rate = float(data['fx_rate'])
@@ -933,13 +1098,14 @@ def api_stocks():
     else:
         fx_rate = 1.0
     s = Stock(
-        demat_account=data['demat_account'], company_name=data['company_name'],
-        ticker=data['ticker'], quantity=int(data['quantity']),
-        avg_price=float(data['avg_price']), current_price=float(data['current_price']),
+        demat_account=demat, company_name=data['company_name'],
+        ticker=ticker, quantity=add_qty,
+        avg_price=add_price, current_price=float(data['current_price']),
         sector=data.get('sector', ''), exchange=data.get('exchange', 'NSE'),
         last_updated=data.get('last_updated', ''),
         currency=currency, fx_rate=fx_rate,
         purchase_date=data.get('purchase_date', ''),
+        tags=_norm_tags(data.get('tags')),
     )
     db.session.add(s)
     db.session.commit()
@@ -1001,6 +1167,21 @@ def ccy_prefix(currency):
     return '$' if (currency or 'INR').upper() == 'USD' else '₹'
 
 
+def _get_or_create_demat_account(name):
+    """The DEMAT (broker) account named `name`, created if it doesn't exist."""
+    name = (name or 'Broker').strip()
+    acct = Account.query.filter(
+        Account.account_type_code == 'DEMAT',
+        db.func.lower(Account.name) == name.lower(),
+    ).first()
+    if not acct:
+        acct = Account(name=name, account_type_code='DEMAT',
+                       current_balance=0, subtype='chart')
+        db.session.add(acct)
+        db.session.flush()
+    return acct
+
+
 @app.route('/api/stocks/sell', methods=['POST'])
 def api_stocks_sell():
     """Sell part/all of a holding (double-entry): reduce quantity and credit the
@@ -1018,21 +1199,24 @@ def api_stocks_sell():
     fx = stock.fx_rate or 1.0
     proceeds_inr = qty * price * fx
     realized_inr = (price - stock.avg_price) * qty * fx
-    ticker, currency = stock.ticker, stock.currency
+    ticker, currency, demat = stock.ticker, stock.currency, stock.demat_account
 
     stock.quantity -= qty
     stock_dict = stock.to_dict() if stock.quantity > 0 else None
     if stock.quantity <= 0:
         db.session.delete(stock)
 
-    acct = None
+    # Proceeds credit an explicit account if given, else the matching broker
+    # (DEMAT) account named after the demat — created on the fly if needed.
     if data.get('account_id'):
         acct = Account.query.get_or_404(int(data['account_id']))
-        services.post_transaction(
-            from_account_id=None, to_account_id=acct.id, amount=proceeds_inr,
-            category_code='STOCK_SELL', transaction_date=data.get('date') or date.today().isoformat(),
-            description=f'Sell {qty} {ticker} @ {ccy_prefix(currency)}{price}', commit=False,
-        )
+    else:
+        acct = _get_or_create_demat_account(demat)
+    services.post_transaction(
+        from_account_id=None, to_account_id=acct.id, amount=proceeds_inr,
+        category_code='STOCK_SELL', transaction_date=data.get('date') or date.today().isoformat(),
+        description=f'Sell {qty} {ticker} @ {ccy_prefix(currency)}{price}', commit=False,
+    )
     db.session.commit()
     return jsonify({
         'stock': stock_dict,
@@ -1081,6 +1265,8 @@ def api_stock(id):
             s.fx_rate = 1.0
     if 'fx_rate' in data:
         s.fx_rate = float(data.get('fx_rate') or s.fx_rate or 1.0)
+    if 'tags' in data:
+        s.tags = _norm_tags(data.get('tags'))
     db.session.commit()
     return jsonify(s.to_dict())
 
@@ -1341,18 +1527,21 @@ def _xls_sheet_name(name, used):
     return clean
 
 
-def _export_rows(stocks):
-    """(name, qty, buy, current, invested, current_total) tuples from Stock rows."""
+def _export_rows(stocks, total_cur=0):
+    """(name, qty, buy, current, invested, current_total, weight_fraction) tuples.
+    weight = holding current value / total portfolio current value."""
     out = []
     for s in stocks:
         d = s.to_dict()
+        w = (d['current_value'] / total_cur) if total_cur else 0
         out.append((d['company_name'], s.quantity or 0, d['avg_price'], d['current_price'],
-                    d['invested_value'], d['current_value']))
+                    d['invested_value'], d['current_value'], w))
     return out
 
 
-def _consolidate_rows(stocks):
-    """Aggregate by ticker: total qty, weighted-avg buy price, summed inv/current."""
+def _consolidate_rows(stocks, total_cur=0):
+    """Aggregate by ticker: total qty, weighted-avg buy price, summed inv/current,
+    and portfolio weight (current value / total current value)."""
     agg = {}
     for s in stocks:
         d = s.to_dict()
@@ -1367,17 +1556,20 @@ def _consolidate_rows(stocks):
     rows = []
     for g in agg.values():
         buy = g['qa'] / g['qty'] if g['qty'] else 0
-        rows.append((g['name'], g['qty'], buy, g['ltp'], g['inv'], g['cur']))
+        w = (g['cur'] / total_cur) if total_cur else 0
+        rows.append((g['name'], g['qty'], buy, g['ltp'], g['inv'], g['cur'], w))
     return rows
 
 
-def _holdings_xlsx(head, sheets, fname):
+def _holdings_xlsx(head, sheets, fname, extra_formats=None):
     """Build a multi-sheet holdings workbook and return it as a Flask Response.
 
     `head` is the header list — the 8 standard columns, optionally followed by
     extra column labels. `sheets` is a list of (sheet_name, data_rows) where
     each data row is (name, qty, buy, cur_price, invested, current_total) plus
-    one trailing value per extra column. Sheet 1 is the consolidated one.
+    one trailing value per extra column. `extra_formats` gives each extra
+    column's format ('money' default or 'percent'; percent values are fractions).
+    Sheet 1 is the consolidated one.
     """
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -1387,6 +1579,12 @@ def _holdings_xlsx(head, sheets, fname):
     tot_font = Font(bold=True)
     money = '#,##0.00'
     n_extra = max(0, len(head) - 8)
+    fmts = (extra_formats or []) + ['money'] * n_extra
+
+    def _round_extra(e, i):
+        if not isinstance(e, (int, float)):
+            return e
+        return round(e, 4) if fmts[i] == 'percent' else round(e, 2)
 
     def write_sheet(ws, data_rows):
         ws.append(head)
@@ -1401,7 +1599,7 @@ def _holdings_xlsx(head, sheets, fname):
             pct = (pl / inv * 100) if inv else 0
             ws.append([name, round(qty, 4), round(buy, 4), round(cur_price, 4), round(inv, 2),
                        round(cur, 2), round(pl, 2), round(pct, 2) / 100]
-                      + [round(e, 2) if isinstance(e, (int, float)) else e for e in extras])
+                      + [_round_extra(e, i) for i, e in enumerate(extras)])
             t_qty += qty; t_inv += inv; t_cur += cur
             for i, e in enumerate(extras):
                 if isinstance(e, (int, float)):
@@ -1409,13 +1607,15 @@ def _holdings_xlsx(head, sheets, fname):
         t_pl = t_cur - t_inv
         t_pct = (t_pl / t_inv) if t_inv else 0
         ws.append(['TOTAL', round(t_qty, 4), None, None, round(t_inv, 2), round(t_cur, 2), round(t_pl, 2), round(t_pct, 4)]
-                  + [round(e, 2) for e in t_extra])
+                  + [_round_extra(e, i) for i, e in enumerate(t_extra)])
         for c in ws[ws.max_row]:
             c.font = tot_font
         for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
-            for col in [3, 4, 5, 6, 7] + list(range(9, 9 + n_extra)):
+            for col in [3, 4, 5, 6, 7]:
                 row[col - 1].number_format = money
             row[7].number_format = '0.00%'
+            for i in range(n_extra):
+                row[8 + i].number_format = '0.00%' if fmts[i] == 'percent' else money
         widths = [30, 12, 12, 14, 16, 16, 14, 16] + [16] * n_extra
         for i, w in enumerate(widths):
             ws.column_dimensions[get_column_letter(i + 1)].width = w
@@ -1452,11 +1652,13 @@ def api_stocks_export():
     if not stocks:
         return jsonify({'error': 'No stocks to export'}), 400
 
-    HEAD = ['Name', 'Qty', 'Buy Price', 'Current Price', 'Invested Total', 'Current Total', 'P&L', '% Profit & Loss']
-    sheets = [('Consolidated', _consolidate_rows(stocks))]
+    total_cur = sum(s.to_dict()['current_value'] for s in stocks)
+    HEAD = ['Name', 'Qty', 'Buy Price', 'Current Price', 'Invested Total', 'Current Total', 'P&L', '% Profit & Loss', 'Weight']
+    sheets = [('Consolidated', _consolidate_rows(stocks, total_cur))]
     for acc in sorted({s.demat_account for s in stocks}):
-        sheets.append((acc, _export_rows([s for s in stocks if s.demat_account == acc])))
-    return _holdings_xlsx(HEAD, sheets, f'stocks_selected_{date.today().isoformat()}.xlsx')
+        sheets.append((acc, _export_rows([s for s in stocks if s.demat_account == acc], total_cur)))
+    return _holdings_xlsx(HEAD, sheets, f'stocks_selected_{date.today().isoformat()}.xlsx',
+                          extra_formats=['percent'])
 
 
 def _mf_export_rows(funds):
@@ -1558,11 +1760,15 @@ def api_refresh_prices():
     quotes = prices.fetch_stock_prices_bulk(stocks_to_refresh)
     fx_cache = {'INR': 1.0}   # currency → INR rate, fetched at most once per refresh
     for s in stocks_to_refresh:
-        price, currency, prev_close = quotes.get(id(s), (None, None, None))
+        price, currency, prev_close, wk_hi, wk_lo = quotes.get(id(s), (None, None, None, None, None))
         if price is not None:
             s.current_price = price
             if prev_close is not None:
                 s.prev_close = prev_close
+            if wk_hi is not None:
+                s.week52_high = wk_hi
+            if wk_lo is not None:
+                s.week52_low = wk_lo
             s.last_updated = today
             cur = (currency or s.currency or 'INR').upper()
             s.currency = cur
@@ -1669,4 +1875,8 @@ if __name__ == '__main__':
         threading.Timer(1.5, lambda: webbrowser.open('http://localhost:5000')).start()
         app.run(host='127.0.0.1', port=5000, debug=False)
     else:
-        app.run(debug=True, port=5000)
+        # Bind 0.0.0.0 and honour $PORT so cloud hosts (Render, etc.) can route to
+        # the app. Debug off when a PORT is provided (production). gunicorn is the
+        # real production entrypoint; this just removes the localhost footgun.
+        port = int(os.environ.get('PORT', 5000))
+        app.run(host='0.0.0.0', port=port, debug='PORT' not in os.environ)

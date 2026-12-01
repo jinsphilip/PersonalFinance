@@ -7,6 +7,7 @@
   <div class="card"><div class="card-label">Invested</div><div class="card-value" id="sInvested">—</div></div>
   <div class="card"><div class="card-label">Current Value</div><div class="card-value" id="sCurrent">—</div></div>
   <div class="card"><div class="card-label">Total Gain/Loss</div><div class="card-value" id="sGain">—</div></div>
+  <div class="card"><div class="card-label">Day's Change</div><div class="card-value" id="sDay">—</div></div>
   <div class="card"><div class="card-label">Holdings</div><div class="card-value" id="sCount">—</div></div>
 </div>
 
@@ -14,6 +15,8 @@
   <div class="section-header">
     <span class="section-title">Equity Holdings</span>
     <div class="actions">
+      <input id="filterBox" type="search" placeholder="Filter by name or ticker…" oninput="onFilter(this.value)"
+             style="padding:7px 10px;border:1px solid var(--border,#e6e9ee);border-radius:8px;font-size:13px;min-width:180px;">
       <button class="btn btn-secondary" id="viewBtn" onclick="toggleView()">Consolidated view</button>
       <button class="btn btn-secondary" id="toggleAllBtn" onclick="toggleAll()">Collapse all</button>
       <button class="btn btn-secondary" id="refreshBtn">↻ Refresh Prices</button>
@@ -22,6 +25,7 @@
   </div>
   <div id="lastUpdated" style="font-size:12px;color:#9ca3af;margin:-6px 0 12px;"></div>
   <div id="refreshFailed"></div>
+  <div id="tagBar" class="tag-bar"></div>
   <div id="selBar" class="sel-bar" style="display:none;"></div>
   <div id="groups"></div>
 </div>
@@ -43,7 +47,12 @@
           <div class="form-group"><label>Company Name</label><input name="company_name" required></div>
         </div>
         <div class="form-row">
-          <div class="form-group"><label>Ticker</label><input name="ticker" required placeholder="TCS / DELL"></div>
+          <div class="form-group" style="position:relative">
+            <label>Ticker</label>
+            <input name="ticker" id="tickerInput" autocomplete="off" required placeholder="Type 3+ letters to search…"
+                   oninput="onTickerInput(this.value)" onblur="hideTickerSuggest()">
+            <div id="tickerSuggest" class="autocomplete-box" style="display:none"></div>
+          </div>
           <div class="form-group"><label>Exchange</label>
             <select name="exchange" onchange="onExchangeChange(this.value)">
               <option value="NSE">NSE</option><option value="BSE">BSE</option>
@@ -65,6 +74,10 @@
         </div>
         <div class="form-row single">
           <div class="form-group"><label>Purchase Date (for CAGR — optional)</label><input name="purchase_date" type="date"></div>
+        </div>
+        <div class="form-row single">
+          <div class="form-group"><label>Tags (comma-separated — e.g. Watchlist, Long-term)</label>
+            <input name="tags" placeholder="Optional — group/monitor stocks by tag"></div>
         </div>
         <p style="font-size:12px;color:#6b7280;margin-top:4px;">
           Enter prices in the stock's own currency. For non-INR stocks the USD→INR
@@ -99,6 +112,39 @@
     </div>
   </div>
 </div>
+
+<div class="modal-overlay" id="sellModal" style="display:none;">
+  <div class="modal modal-sm">
+    <div class="modal-header">
+      <h3>Sell Stock</h3>
+      <button class="modal-close" onclick="closeModal('sellModal')">&times;</button>
+    </div>
+    <form id="sellForm" onsubmit="return saveSell(event)">
+      <div class="modal-body">
+        <input type="hidden" id="sellStockId">
+        <p id="sellStockName" style="font-size:13px;color:#6b7280;margin-bottom:12px;"></p>
+        <div class="form-row">
+          <div class="form-group"><label>Quantity to sell</label>
+            <input id="sellQty" type="number" step="1" min="1" oninput="updateSellProceeds()" required></div>
+          <div class="form-group"><label>Sell Price (native)</label>
+            <input id="sellPrice" type="number" step="any" min="0.0001" oninput="updateSellProceeds()" required></div>
+        </div>
+        <div class="form-row single">
+          <div class="form-group"><label>Proceeds to (broker / bank account)</label>
+            <select id="sellAccount"></select></div>
+        </div>
+        <div class="form-row single">
+          <div class="form-group"><label>Date</label><input id="sellDate" type="date" required></div>
+        </div>
+        <p id="sellProceeds" style="font-size:12px;color:#9ca3af;"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="closeModal('sellModal')">Cancel</button>
+        <button type="submit" class="btn btn-primary">Sell</button>
+      </div>
+    </form>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -106,6 +152,7 @@
 <script>
 const API = '/api/stocks';
 let rows = [];
+let accounts = [];
 let tvChart = null, tvResize = null;
 // Collapsed broker names persist across reloads.
 let collapsed = new Set(JSON.parse(localStorage.getItem('stockCollapsed') || '[]'));
@@ -121,6 +168,86 @@ let view = localStorage.getItem('stockView') || 'broker';
 let selected = new Set();
 let rowIndex = {};
 let brokerKeys = {};
+let filterText = '';
+let tagFilter = localStorage.getItem('stockTagFilter') || '';   // active tag, '' = all
+
+const UNTAGGED = ' untagged';   // sentinel for the "no tags" bucket
+// Case-insensitive filter on company name / ticker + active tag.
+function matchesFilter(r) {
+  if (tagFilter === UNTAGGED) {
+    if ((r.tags || []).length) return false;
+  } else if (tagFilter && !(r.tags || []).some(t => t.toLowerCase() === tagFilter.toLowerCase())) {
+    return false;
+  }
+  if (!filterText) return true;
+  const q = filterText.toLowerCase();
+  return (r.company_name || '').toLowerCase().includes(q)
+      || (r.ticker || '').toLowerCase().includes(q)
+      || (r.tags || []).some(t => t.toLowerCase().includes(q));
+}
+
+// Build the tag chip bar from all tags in the book; clicking a chip filters.
+function renderTagBar() {
+  const bar = document.getElementById('tagBar');
+  if (!bar) return;
+  const counts = {};
+  let untagged = 0;
+  rows.forEach(r => {
+    if ((r.tags || []).length) r.tags.forEach(t => { counts[t] = (counts[t] || 0) + 1; });
+    else untagged++;
+  });
+  const tags = Object.keys(counts).sort((a, b) => a.localeCompare(b));
+  if (!tags.length) { bar.innerHTML = ''; bar.style.display = 'none'; return; }
+  bar.style.display = 'flex';
+  const chip = (label, val, count) =>
+    `<button class="tag-chip${tagFilter === val ? ' active' : ''}" onclick="setTagFilter('${val}')">${esc(label)}${count != null ? ` <span class="tag-count">${count}</span>` : ''}</button>`;
+  bar.innerHTML =
+    `<span class="tag-bar-label">Tags:</span>` +
+    chip('All', '', rows.length) +
+    tags.map(t => chip(t, esc(t), counts[t])).join('') +
+    (untagged ? chip('Untagged', UNTAGGED, untagged) : '');
+}
+function setTagFilter(t) {
+  tagFilter = (tagFilter === t) ? '' : t;      // click active chip to clear
+  localStorage.setItem('stockTagFilter', tagFilter);
+  load(true);                                   // re-render only
+}
+let _filterTimer = null;
+function onFilter(v) {
+  filterText = v.trim();
+  clearTimeout(_filterTimer);
+  _filterTimer = setTimeout(() => load(true), 120);   // re-render only, no refetch
+}
+
+// INR day-change value + previous value for a holding (null-safe).
+function dayValue(r) {
+  return r.day_change != null ? r.day_change * (r.quantity || 0) * (r.fx_rate || 1) : 0;
+}
+function prevValue(r) {
+  return r.prev_close != null ? r.prev_close * (r.quantity || 0) * (r.fx_rate || 1) : 0;
+}
+// Day's-change card for the given holdings (value + %).
+function setDayCard(set) {
+  const el = document.getElementById('sDay');
+  if (!el) return;
+  const priced = (set || rows).filter(r => r.day_change != null && r.prev_close != null);
+  if (!priced.length) { el.textContent = '—'; el.className = 'card-value'; return; }
+  const dv = priced.reduce((s, r) => s + dayValue(r), 0);
+  const pv = priced.reduce((s, r) => s + prevValue(r), 0);
+  const pct = pv > 0 ? dv / pv * 100 : 0;
+  el.textContent = `${dv >= 0 ? '+' : ''}${fmt(dv)} (${dv >= 0 ? '+' : ''}${fmtNum(pct)}%)`;
+  el.className = 'card-value ' + (dv >= 0 ? 'green' : 'red');
+}
+// Aggregate day-change badge for a set of holdings (value + %), or '' if none priced.
+function dayTotalBadge(items) {
+  const priced = items.filter(r => r.day_change != null && r.prev_close != null);
+  if (!priced.length) return '';
+  const dv = priced.reduce((s, r) => s + dayValue(r), 0);
+  const pv = priced.reduce((s, r) => s + prevValue(r), 0);
+  const pct = pv > 0 ? dv / pv * 100 : 0;
+  const up = dv >= 0;
+  return ` · Day <span class="${up ? 'gain' : 'loss'}">${up ? '+' : ''}${fmt(dv)} (${up ? '+' : ''}${fmtNum(pct)}%)</span>`;
+}
 
 function saveCollapsed() { localStorage.setItem('stockCollapsed', JSON.stringify([...collapsed])); }
 
@@ -142,6 +269,26 @@ function tvUrl(r) {
 function tvLink(r) {
   return `<a href="${tvUrl(r)}" target="_blank" rel="noopener" class="tv-link" title="Open ${esc(r.ticker)} in TradingView" onclick="event.stopPropagation()">📈</a>`;
 }
+// Small clickable tag badges for a holding.
+function tagBadges(r) {
+  if (!r.tags || !r.tags.length) return '';
+  return ' ' + r.tags.map(t =>
+    `<span class="tag-badge" title="Filter by ${esc(t)}" onclick="event.stopPropagation();setTagFilter('${esc(t)}')">${esc(t)}</span>`
+  ).join('');
+}
+
+// 52-week range: low – high (native), with a bar showing where LTP sits.
+function wk52Cell(r) {
+  if (r.week52_low == null || r.week52_high == null)
+    return '<span style="color:#9ca3af">—</span>';
+  const sym = ccy(r.currency);
+  const pos = r.week52_pos;
+  const bar = pos != null
+    ? `<div class="wk52-bar" title="${fmtNum(pos)}% of 52-week range"><span style="left:${Math.max(0, Math.min(100, pos))}%"></span></div>`
+    : '';
+  return `<div style="text-align:right;font-size:12px">${sym}${fmtNum(r.week52_low)} – ${sym}${fmtNum(r.week52_high)}</div>${bar}`;
+}
+
 // Daily change vs previous close: arrow + native price move + %, colored.
 function dayCell(r) {
   if (r.day_change_pct == null || r.day_change == null)
@@ -229,6 +376,42 @@ async function drawChart() {
 document.querySelectorAll('#chartRanges [data-range]').forEach(b =>
   b.addEventListener('click', () => { chartRange = b.dataset.range; drawChart(); }));
 
+// ─── Ticker autocomplete (search after 3+ chars) ─────────────────────────────
+let _tkTimer = null, _tkList = [];
+function onTickerInput(v) {
+  const box = document.getElementById('tickerSuggest');
+  const q = v.trim();
+  if (q.length < 3) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  clearTimeout(_tkTimer);
+  _tkTimer = setTimeout(async () => {
+    let list = [];
+    try { list = await apiGet('/api/stocks/search?q=' + encodeURIComponent(q)); } catch (e) {}
+    _tkList = list;
+    if (!list.length) {
+      box.innerHTML = '<div class="ac-empty">No matches (needs internet). Type the ticker manually.</div>';
+      box.style.display = 'block'; return;
+    }
+    box.innerHTML = list.map((s, i) =>
+      `<div class="ac-item" onmousedown="pickTicker(${i})">
+         <b>${esc(s.ticker)}</b> <span class="badge badge-gray">${esc(s.exchange)}</span>
+         <span class="ac-name">${esc(s.name)}</span></div>`).join('');
+    box.style.display = 'block';
+  }, 250);
+}
+function pickTicker(i) {
+  const s = _tkList[i]; if (!s) return;
+  const f = document.getElementById('stockForm');
+  f.ticker.value = s.ticker;
+  if (!f.company_name.value) f.company_name.value = s.name;
+  if (f.exchange) f.exchange.value = s.exchange;
+  const sel = document.getElementById('currencySel'); if (sel) sel.value = s.currency;
+  document.getElementById('tickerSuggest').style.display = 'none';
+}
+function hideTickerSuggest() {
+  // Delay so an onmousedown pick registers before the box hides.
+  setTimeout(() => { const b = document.getElementById('tickerSuggest'); if (b) b.style.display = 'none'; }, 150);
+}
+
 // US exchanges default to USD; NSE/BSE to INR.
 function onExchangeChange(ex) {
   const sel = document.getElementById('currencySel');
@@ -243,8 +426,10 @@ const COLS = [
   { key: 'avg_price', label: 'Avg', num: true, align: 'right' },
   { key: 'current_price', label: 'LTP', num: true, align: 'right' },
   { key: 'day_change_pct', label: 'Day Δ', num: true, align: 'right' },
+  { key: 'week52_pos', label: '52W L–H', num: true, align: 'right' },
   { key: 'invested_value', label: 'Invested', num: true, align: 'right' },
   { key: 'current_value', label: 'Current', num: true, align: 'right' },
+  { key: 'weight', label: 'Weight', num: true, align: 'right' },
   { key: 'gain_loss_pct', label: 'Gain/Loss', num: true, align: 'right' },
 ];
 
@@ -257,12 +442,13 @@ function sortBy(key) {
 }
 
 function sortItems(items) {
-  const col = COLS.find(c => c.key === sortKey) || COLS[6];
+  const col = COLS.find(c => c.key === sortKey);
+  const num = col ? col.num : false;   // unknown keys (e.g. 'demats') sort as text
   const dir = sortDir === 'asc' ? 1 : -1;
   return [...items].sort((a, b) => {
     let x = a[sortKey], y = b[sortKey];
-    if (col.num) { x = Number(x) || 0; y = Number(y) || 0; return (x - y) * dir; }
-    return String(x).localeCompare(String(y)) * dir;
+    if (num) { x = Number(x) || 0; y = Number(y) || 0; return (x - y) * dir; }
+    return String(x ?? '').localeCompare(String(y ?? '')) * dir;
   });
 }
 
@@ -327,21 +513,25 @@ function syncBrokerChecks() {
     cb.indeterminate = sel > 0 && sel < keys.length;
   });
 }
-// Top summary cards: selected rows if any are ticked, otherwise the whole book.
+// The actual holdings the summary reflects: selected rows if any are ticked
+// (consolidated keys expand to every demat holding), otherwise the whole book.
+function summaryStockRows() {
+  if (!selected.size) return rows;
+  const ids = new Set(selectedStockIds());
+  return rows.filter(r => ids.has(r.id));
+}
+// Top summary cards, incl. Day's Change — all follow the current selection.
 function refreshSummary() {
-  let inv = 0, cur = 0, n = 0;
-  if (selected.size) {
-    selected.forEach(k => { const d = rowIndex[k]; if (d) { n++; inv += d.inv; cur += d.cur; } });
-  } else {
-    rows.forEach(r => { inv += r.invested_value; cur += r.current_value; });
-    n = rows.length;
-  }
+  const set = summaryStockRows();
+  let inv = 0, cur = 0;
+  set.forEach(r => { inv += r.invested_value; cur += r.current_value; });
   document.getElementById('sInvested').textContent = fmt(inv);
   document.getElementById('sCurrent').textContent = fmt(cur);
   const g = document.getElementById('sGain');
   g.textContent = fmt(cur - inv);
   g.className = 'card-value ' + (cur - inv >= 0 ? 'green' : 'red');
-  document.getElementById('sCount').textContent = n;
+  document.getElementById('sCount').textContent = selected.size ? selected.size : rows.length;
+  setDayCard(set);
 }
 function updateSelBar() {
   const bar = document.getElementById('selBar');
@@ -403,27 +593,46 @@ async function exportSelected() {
   } catch (e) { showToast('Export failed: ' + (e.message || e), 'error'); }
 }
 
-async function load() {
-  rows = await apiGet(API);
+async function load(skipFetch) {
+  if (!skipFetch) {
+    rows = await apiGet(API);
+    accounts = await apiGet('/api/accounts').catch(() => []);
+  }
   rowIndex = {}; brokerKeys = {};   // rebuilt as rows render below
 
   // Toggle visibility of broker-only controls.
   document.getElementById('viewBtn').textContent = view === 'broker' ? 'Consolidated view' : 'By broker view';
   document.getElementById('toggleAllBtn').style.display = view === 'broker' ? '' : 'none';
 
+  renderTagBar();
   const wrap = document.getElementById('groups');
   if (!rows.length) { wrap.innerHTML = '<div class="empty">No stocks yet. Add one to get started.</div>'; refreshSummary(); return; }
 
-  if (view === 'consolidated') { renderConsolidated(wrap, rows); return; }
+  // Apply the tag + text filters (both views).
+  const shown = rows.filter(matchesFilter);
+  if (!shown.length) {
+    const what = tagFilter === UNTAGGED ? 'Untagged'
+               : tagFilter ? `tag “${esc(tagFilter)}”`
+               : `“${esc(filterText)}”`;
+    wrap.innerHTML = `<div class="empty">No holdings match ${what}.</div>`;
+    refreshSummary(); updateSelBar(); return;
+  }
 
-  const accounts = [...new Set(rows.map(r => r.demat_account))].sort();
-  wrap.innerHTML = accounts.map(acc => {
-    const items = sortItems(rows.filter(r => r.demat_account === acc));
+  // Portfolio weight = each holding's current value as a % of the displayed total.
+  const shownTotal = shown.reduce((s, r) => s + r.current_value, 0);
+  shown.forEach(r => { r.weight = shownTotal > 0 ? r.current_value / shownTotal * 100 : 0; });
+
+  if (view === 'consolidated') { renderConsolidated(wrap, shown); return; }
+
+  const brokerNames = [...new Set(shown.map(r => r.demat_account))].sort();
+  wrap.innerHTML = brokerNames.map(acc => {
+    const items = sortItems(shown.filter(r => r.demat_account === acc));
     brokerKeys[acc] = items.map(selKey);
     const aInv = items.reduce((s, r) => s + r.invested_value, 0);
     const aCur = items.reduce((s, r) => s + r.current_value, 0);
     const aPL = aCur - aInv;
     const aPct = aInv > 0 ? aPL / aInv * 100 : 0;
+    const aWeight = shownTotal > 0 ? aCur / shownTotal * 100 : 0;
     const isOpen = !collapsed.has(acc);
     return `
       <div class="broker-group">
@@ -436,7 +645,7 @@ async function load() {
           <span class="broker-meta">${items.length} holding${items.length>1?'s':''}
             · Inv ${fmt(aInv)} · Cur ${fmt(aCur)}
             · <span class="${aPL>=0?'gain':'loss'}">${aPL>=0?'+':''}${fmt(aPL)}</span>
-            · ${gainPctBadge(aPct)}</span>
+            · ${gainPctBadge(aPct)} · Wt ${fmtNum(aWeight)}%${dayTotalBadge(items)}</span>
         </div>
         <div class="broker-body" style="display:${isOpen ? 'block' : 'none'}">
           <div class="table-wrap"><table class="rtable">
@@ -444,25 +653,28 @@ async function load() {
             <tbody>${items.map(r => `
               <tr>
                 ${selCell(r)}
-                <td data-label="Company">${esc(r.company_name)}</td>
+                <td data-label="Company">${esc(r.company_name)}${tagBadges(r)}</td>
                 <td data-label="Ticker">${esc(r.ticker)} <span class="badge badge-gray">${esc(r.exchange)}</span>${r.currency && r.currency !== 'INR' ? ` <span class="badge badge-orange">${esc(r.currency)}</span>` : ''} ${chartBtn(r)} ${screenerLink(r)}</td>
                 <td data-label="Qty" style="text-align:right">${r.quantity}</td>
                 <td data-label="Avg" style="text-align:right">${ccy(r.currency)}${fmtNum(r.avg_price)}</td>
                 <td data-label="LTP" style="text-align:right">${ccy(r.currency)}${fmtNum(r.current_price)}</td>
                 <td data-label="Day Δ" style="text-align:right">${dayCell(r)}</td>
+                <td data-label="52W L–H" style="text-align:right">${wk52Cell(r)}</td>
                 <td data-label="Invested" style="text-align:right">${fmt(r.invested_value)}</td>
                 <td data-label="Current" style="text-align:right">${fmt(r.current_value)}</td>
+                <td data-label="Weight" style="text-align:right">${r.weight!=null?fmtNum(r.weight)+'%':''}</td>
                 <td data-label="Gain/Loss" style="text-align:right">${gainPctBadge(r.gain_loss_pct)}${r.cagr_pct!=null?`<br><span class="badge badge-gray" title="Annualised return (CAGR) since purchase date">${r.cagr_pct}%/yr</span>`:''}</td>
                 <td data-label="Actions"><div class="actions">
-                  <button class="btn-icon" onclick='openEdit(${r.id})'>✎</button>
-                  <button class="btn-icon del" onclick='del(${r.id})'>🗑</button>
+                  <button class="btn-icon" title="Sell" onclick='openSell(${r.id})'>💰</button>
+                  <button class="btn-icon" title="Edit" onclick='openEdit(${r.id})'>✎</button>
+                  <button class="btn-icon del" title="Delete" onclick='del(${r.id})'>🗑</button>
                 </div></td>
               </tr>`).join('')}</tbody>
           </table></div>
         </div>
       </div>`;
   }).join('');
-  updateToggleAllLabel(accounts);
+  updateToggleAllLabel(brokerNames);
   updateSelBar();
 }
 
@@ -482,10 +694,12 @@ function consolidate(items) {
         id: r.id, ticker: r.ticker, company_name: r.company_name, exchange: r.exchange,
         currency: r.currency, quantity: 0, _qa: 0,
         invested_value: 0, current_value: 0, current_price: r.current_price, demats: [],
-        // Same across demats of a ticker (shared LTP + prev close).
+        // Same across demats of a ticker (shared LTP + prev close + 52w range).
         day_change: r.day_change, day_change_pct: r.day_change_pct,
+        week52_high: r.week52_high, week52_low: r.week52_low, week52_pos: r.week52_pos, tags: [],
       };
     }
+    (r.tags || []).forEach(t => { if (!map[k].tags.includes(t)) map[k].tags.push(t); });
     const g = map[k];
     g.quantity += Number(r.quantity) || 0;
     g._qa += (Number(r.quantity) || 0) * (Number(r.avg_price) || 0);
@@ -502,26 +716,32 @@ function consolidate(items) {
 }
 
 function renderConsolidated(wrap, source) {
-  const items = sortItems(consolidate(source));
-  if (!items.length) { wrap.innerHTML = '<div class="empty">No holdings yet.</div>'; refreshSummary(); return; }
+  const agg = consolidate(source);
+  if (!agg.length) { wrap.innerHTML = '<div class="empty">No holdings yet.</div>'; refreshSummary(); return; }
+  // Assign weight BEFORE sorting so the Weight column is sortable.
+  const total = agg.reduce((s, r) => s + r.current_value, 0);
+  agg.forEach(r => { r.weight = total > 0 ? r.current_value / total * 100 : 0; });
+  const items = sortItems(agg);
   const header = COLS.map(c => {
     const arrow = sortKey === c.key ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '';
     return `<th style="text-align:${c.align};cursor:pointer;user-select:none" onclick="sortBy('${c.key}')">${c.label}${arrow}</th>`;
   }).join('');
   wrap.innerHTML = `
     <div class="table-wrap"><table class="rtable">
-      <thead><tr>${selHeaderCell()}${header}<th>Demats</th></tr></thead>
+      <thead><tr>${selHeaderCell()}${header}<th style="cursor:pointer;user-select:none" onclick="sortBy('demats')">Demats${sortKey==='demats'?(sortDir==='asc'?' ▲':' ▼'):''}</th></tr></thead>
       <tbody>${items.map(r => `
         <tr>
           ${selCell(r)}
-          <td data-label="Company">${esc(r.company_name)}</td>
+          <td data-label="Company">${esc(r.company_name)}${tagBadges(r)}</td>
           <td data-label="Ticker">${esc(r.ticker)} <span class="badge badge-gray">${esc(r.exchange)}</span>${r.currency && r.currency !== 'INR' ? ` <span class="badge badge-orange">${esc(r.currency)}</span>` : ''} ${chartBtn(r)} ${screenerLink(r)}</td>
           <td data-label="Qty" style="text-align:right">${r.quantity}</td>
           <td data-label="Avg" style="text-align:right">${ccy(r.currency)}${fmtNum(r.avg_price)}</td>
           <td data-label="LTP" style="text-align:right">${ccy(r.currency)}${fmtNum(r.current_price)}</td>
                 <td data-label="Day Δ" style="text-align:right">${dayCell(r)}</td>
+                <td data-label="52W L–H" style="text-align:right">${wk52Cell(r)}</td>
           <td data-label="Invested" style="text-align:right">${fmt(r.invested_value)}</td>
           <td data-label="Current" style="text-align:right">${fmt(r.current_value)}</td>
+                <td data-label="Weight" style="text-align:right">${r.weight!=null?fmtNum(r.weight)+'%':''}</td>
           <td data-label="Gain/Loss" style="text-align:right">${gainPctBadge(r.gain_loss_pct)}</td>
           <td data-label="Demats" style="font-size:12px;color:#6b7280">${esc(r.demats.join(' · '))}</td>
         </tr>`).join('')}</tbody>
@@ -562,9 +782,14 @@ async function saveForm(e) {
   const data = formToObject('stockForm');
   const id = data.id;
   try {
-    if (id) await apiSend(`${API}/${id}`, 'PUT', data);
-    else await apiSend(API, 'POST', data);
-    closeModal('formModal'); showToast('Saved'); load();
+    let res;
+    if (id) res = await apiSend(`${API}/${id}`, 'PUT', data);
+    else res = await apiSend(API, 'POST', data);
+    closeModal('formModal');
+    showToast(res && res.merged
+      ? `Merged into existing ${esc(res.ticker)} — avg buy ₹${fmtNum(res.avg_price)}, qty ${res.quantity}`
+      : 'Saved');
+    load();
   } catch { showToast('Save failed', 'error'); }
   return false;
 }
@@ -573,6 +798,69 @@ function del(id) {
     try { await apiSend(`${API}/${id}`, 'DELETE'); showToast('Deleted'); load(); }
     catch { showToast('Delete failed', 'error'); }
   });
+}
+
+// ─── Sell a holding (proceeds → matching broker account) ─────────────────────
+let _sellStock = null;
+function openSell(id) {
+  const r = rows.find(x => x.id === id);
+  if (!r) return;
+  _sellStock = r;
+  document.getElementById('sellStockId').value = id;
+  document.getElementById('sellStockName').textContent =
+    `${r.company_name} · ${r.ticker} — you hold ${r.quantity} @ avg ${ccy(r.currency)}${fmtNum(r.avg_price)} in ${r.demat_account}`;
+  const q = document.getElementById('sellQty');
+  q.value = r.quantity; q.max = r.quantity;
+  document.getElementById('sellPrice').value = r.current_price || r.avg_price;
+  document.getElementById('sellDate').value = new Date().toISOString().slice(0, 10);
+  // Destination dropdown: matching broker account first, then bank/wallet/demat.
+  const usable = accounts.filter(a => ['BANK', 'WALLET', 'DEMAT'].includes(a.account_type_code));
+  const match = usable.find(a => a.account_type_code === 'DEMAT'
+    && a.name.toLowerCase() === (r.demat_account || '').toLowerCase());
+  const opts = [];
+  if (!match) opts.push(`<option value="auto" selected>➕ Create broker account “${esc(r.demat_account)}”</option>`);
+  usable.forEach(a => {
+    const sel = match && a.id === match.id ? ' selected' : '';
+    opts.push(`<option value="${a.id}"${sel}>${esc(a.name)} · ${esc(a.account_type_name)} (${fmt(a.current_balance)})</option>`);
+  });
+  document.getElementById('sellAccount').innerHTML = opts.join('');
+  updateSellProceeds();
+  openModal('sellModal');
+}
+function updateSellProceeds() {
+  const r = _sellStock; if (!r) return;
+  const qty = parseFloat(document.getElementById('sellQty').value);
+  const price = parseFloat(document.getElementById('sellPrice').value);
+  const el = document.getElementById('sellProceeds');
+  if (!(qty > 0 && price > 0)) { el.textContent = ''; return; }
+  const native = qty * price;
+  const inr = native * (r.fx_rate || 1);
+  const realized = (price - r.avg_price) * qty * (r.fx_rate || 1);
+  const sign = realized >= 0 ? '+' : '';
+  el.innerHTML = `Proceeds ≈ ${ccy(r.currency)}${fmtNum(native)}`
+    + (r.currency !== 'INR' ? ` (₹${fmtNum(inr)})` : '')
+    + ` · realized <span class="${realized >= 0 ? 'gain' : 'loss'}">${sign}₹${fmtNum(realized)}</span>`;
+}
+async function saveSell(e) {
+  e.preventDefault();
+  const acc = document.getElementById('sellAccount').value;
+  const body = {
+    stock_id: document.getElementById('sellStockId').value,
+    quantity: document.getElementById('sellQty').value,
+    price: document.getElementById('sellPrice').value,
+    date: document.getElementById('sellDate').value,
+  };
+  if (acc && acc !== 'auto') body.account_id = acc;   // omit → backend auto-creates broker acct
+  try {
+    const res = await apiSend('/api/stocks/sell', 'POST', body);
+    closeModal('sellModal');
+    const rz = res.realized || 0;
+    showToast(`Sold — realized ${rz >= 0 ? '+' : ''}₹${fmtNum(rz)}, credited ${esc(res.account.name)}`);
+    load();
+  } catch (err) {
+    showToast('Sell failed: ' + (err && err.message ? err.message.slice(0, 120) : 'unknown'), 'error');
+  }
+  return false;
 }
 
 function showFailed(failed) {

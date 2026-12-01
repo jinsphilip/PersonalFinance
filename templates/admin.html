@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Admin · FinTracker{% endblock %}
+{% block page_title %}Admin · Backup &amp; Restore{% endblock %}
+
+{% block content %}
+<div class="section">
+  <div class="section-header"><span class="section-title">Database</span></div>
+  <p style="font-size:13px;color:#6b7280;margin:0 0 16px;">
+    Your whole portfolio lives in a single SQLite file. Use these to back it up or
+    to move it between machines (e.g. from your PC to this hosted copy).
+  </p>
+
+  <div class="cards-row" style="align-items:stretch">
+    {% if is_sqlite %}
+    <div class="card" style="flex:1;min-width:240px;text-align:left">
+      <div class="card-label">Download database</div>
+      <p style="font-size:12.5px;color:#6b7280;margin:6px 0 12px;">
+        Saves a consistent copy of the current data as <code>finance-YYYY-MM-DD.db</code>.
+      </p>
+      <a class="btn btn-secondary" href="/admin/db/download">⬇ Download DB</a>
+    </div>
+    {% else %}
+    <div class="card" style="flex:1;min-width:240px;text-align:left">
+      <div class="card-label">Backups</div>
+      <p style="font-size:12.5px;color:#6b7280;margin:6px 0 0;">
+        This instance uses <b>Postgres</b>. Use your database provider's backups
+        (e.g. Neon branching / point-in-time restore) for backups.
+      </p>
+    </div>
+    {% endif %}
+
+    <div class="card" style="flex:1;min-width:240px;text-align:left">
+      <div class="card-label">Import database (from your PC's finance.db)</div>
+      <p style="font-size:12.5px;color:#6b7280;margin:6px 0 12px;">
+        Replaces <b>all</b> current data with the rows from an uploaded SQLite
+        <code>.db</code> file. There's no undo — keep a copy of your file.
+      </p>
+      <form id="upForm" onsubmit="return uploadDb(event)">
+        <input type="file" id="dbfile" accept=".db,.sqlite,.sqlite3" required
+               style="display:block;margin-bottom:10px;font-size:13px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:#374151;margin-bottom:12px;cursor:pointer">
+          <input type="checkbox" id="confirmReplace" required> I understand this overwrites all current data.
+        </label>
+        <button type="submit" class="btn btn-primary">⬆ Import &amp; replace</button>
+      </form>
+      <p id="upMsg" style="font-size:12.5px;margin-top:10px;"></p>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function uploadDb(e) {
+  e.preventDefault();
+  const file = document.getElementById('dbfile').files[0];
+  if (!file) { showToast('Choose a .db file', 'error'); return false; }
+  if (!document.getElementById('confirmReplace').checked) { showToast('Tick the confirm box', 'error'); return false; }
+  const msg = document.getElementById('upMsg');
+  const fd = new FormData(); fd.append('dbfile', file);
+  msg.textContent = 'Uploading…'; msg.style.color = '#6b7280';
+  try {
+    const r = await fetch('/admin/db/upload', { method: 'POST', body: fd });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { msg.textContent = j.error || ('Import failed (HTTP ' + r.status + ')'); msg.style.color = '#ef4444'; return false; }
+    msg.textContent = (j.message || 'Imported.') + ' Reloading…';
+    msg.style.color = '#16a34a';
+    showToast('Data imported');
+    setTimeout(() => location.href = '/', 1200);
+  } catch (err) {
+    msg.textContent = 'Import failed: ' + (err.message || err);
+    msg.style.color = '#ef4444';
+  }
+  return false;
+}
+</script>
+{% endblock %}
